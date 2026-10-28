@@ -10,6 +10,12 @@ use crate::basics::{
 
 const MAX_DASHES: usize = 32;
 
+/// The most vertices one pass emits. Each dash ends a fixed length further
+/// along, so a pattern far shorter than the line (1e-300 units on a line of
+/// 100) asks for more steps than there are distinct positions, and the walk
+/// never ends. Sixteen million is beyond any drawing.
+const MAX_DASH_VERTICES: usize = 1 << 24;
+
 // ============================================================================
 // VcgenDash
 // ============================================================================
@@ -43,6 +49,8 @@ pub struct VcgenDash {
     closed: u32,
     status: Status,
     src_vertex: usize,
+    /// Vertices emitted since `rewind`.
+    emitted: usize,
 }
 
 impl VcgenDash {
@@ -62,6 +70,7 @@ impl VcgenDash {
             closed: 0,
             status: Status::Initial,
             src_vertex: 0,
+            emitted: 0,
         }
     }
 
@@ -72,7 +81,14 @@ impl VcgenDash {
         self.curr_dash = 0;
     }
 
+    /// Add a dash and the gap after it. A negative or non-finite length is
+    /// not a length, and the pair is ignored: a negative one walks the
+    /// pattern backwards, so the dasher would never reach the end of the line.
     pub fn add_dash(&mut self, dash_len: f64, gap_len: f64) {
+        let valid = |len: f64| len.is_finite() && len >= 0.0;
+        if !valid(dash_len) || !valid(gap_len) {
+            return;
+        }
         if self.num_dashes < MAX_DASHES {
             self.total_dash_len += dash_len + gap_len;
             self.dashes[self.num_dashes] = dash_len;
@@ -80,6 +96,11 @@ impl VcgenDash {
             self.dashes[self.num_dashes] = gap_len;
             self.num_dashes += 1;
         }
+    }
+
+    /// Whether the pattern has any length to walk along the line.
+    fn has_length(&self) -> bool {
+        self.total_dash_len > 0.0
     }
 
     pub fn dash_start(&mut self, ds: f64) {
@@ -90,6 +111,18 @@ impl VcgenDash {
     fn calc_dash_start(&mut self, mut ds: f64) {
         self.curr_dash = 0;
         self.curr_dash_start = 0.0;
+        // A pattern of no length is never walked through (and draws nothing,
+        // see `vertex`).
+        if !self.has_length() {
+            return;
+        }
+        // The walk below goes dash by dash: whole periods are dropped first,
+        // keeping one, so it lands where the long walk would, in at most one
+        // period (a plain walk to 1e300 never ends). NaN for an infinite
+        // offset, which starts the pattern at its beginning.
+        if ds >= self.total_dash_len * 2.0 {
+            ds = ds % self.total_dash_len + self.total_dash_len;
+        }
         while ds > 0.0 {
             if ds > self.dashes[self.curr_dash] {
                 ds -= self.dashes[self.curr_dash];
@@ -139,6 +172,7 @@ impl VcgenDash {
         }
         self.status = Status::Ready;
         self.src_vertex = 0;
+        self.emitted = 0;
     }
 
     pub fn vertex(&mut self, x: &mut f64, y: &mut f64) -> u32 {
@@ -156,7 +190,8 @@ impl VcgenDash {
                     // fall through to Ready
                 }
                 Status::Ready => {
-                    if self.num_dashes < 2 || self.src_vertices.size() < 2 {
+                    // A pattern of no length never moves along the line.
+                    if self.num_dashes < 2 || self.src_vertices.size() < 2 || !self.has_length() {
                         cmd = PATH_CMD_STOP;
                         continue; // re-check while condition (is_stop → break)
                     }
@@ -173,6 +208,11 @@ impl VcgenDash {
                     return PATH_CMD_MOVE_TO;
                 }
                 Status::Polyline => {
+                    self.emitted += 1;
+                    if self.emitted > MAX_DASH_VERTICES {
+                        self.status = Status::Stop;
+                        continue;
+                    }
                     let dash_rest = self.dashes[self.curr_dash] - self.curr_dash_start;
 
                     cmd = if (self.curr_dash & 1) != 0 {
@@ -451,5 +491,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- degenerate patterns ---
+
+    fn count_gen_vertices(gen: &mut VcgenDash, cap: usize) -> usize {
+        gen.rewind(0);
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut n = 0;
+        while n < cap && !is_stop(gen.vertex(&mut x, &mut y)) {
+            n += 1;
+        }
+        n
+    }
+
+    fn line_with(dashes: &[(f64, f64)]) -> VcgenDash {
+        let mut gen = VcgenDash::new();
+        for &(dash, gap) in dashes {
+            gen.add_dash(dash, gap);
+        }
+        gen.add_vertex(0.0, 0.0, PATH_CMD_MOVE_TO);
+        gen.add_vertex(100.0, 0.0, PATH_CMD_LINE_TO);
+        gen
+    }
+
+    // A pattern whose lengths add up to nothing never moves along the line:
+    // each step consumes 0 of it. Such a pattern draws nothing, as an empty
+    // pattern does.
+    #[test]
+    fn a_zero_length_pattern_draws_nothing() {
+        assert_eq!(count_gen_vertices(&mut line_with(&[(0.0, 0.0)]), 1_000_000), 0);
+        assert_eq!(
+            count_gen_vertices(&mut line_with(&[(0.0, 0.0), (0.0, 0.0)]), 1_000_000),
+            0
+        );
+    }
+
+    // A negative or non-finite length is not a length. A negative dash walks
+    // backwards, so the dasher would never reach the end of the line.
+    #[test]
+    fn negative_and_non_finite_dash_lengths_are_ignored() {
+        for bad in [(-5.0, 1.0), (1.0, -5.0), (f64::NAN, 1.0), (1.0, f64::INFINITY)] {
+            assert_eq!(
+                count_gen_vertices(&mut line_with(&[bad]), 1_000_000),
+                0,
+                "pattern {bad:?}"
+            );
+            // A bad pair next to a good one leaves the good one.
+            assert_eq!(
+                count_gen_vertices(&mut line_with(&[bad, (20.0, 10.0)]), 1_000_000),
+                count_gen_vertices(&mut line_with(&[(20.0, 10.0)]), 1_000_000),
+                "pattern {bad:?} + (20, 10)"
+            );
+        }
+    }
+
+    // A pattern far below the line's resolution: the dash ends stop moving
+    // once the step is under one ulp of the coordinates, so the walk would
+    // never end. One pass emits at most MAX_DASH_VERTICES.
+    #[test]
+    fn a_pattern_finer_than_the_coordinates_ends() {
+        let n = crate::test_support::finishes_within(30, || {
+            count_gen_vertices(&mut line_with(&[(1e-300, 1e-300)]), usize::MAX)
+        });
+        assert!(n <= MAX_DASH_VERTICES + 1, "{n} vertices");
+    }
+
+    // `dash_start` walks the pattern dash by dash to the offset: at 1e300
+    // each subtraction is absorbed, so a plain walk never gets there.
+    #[test]
+    fn a_huge_dash_start_is_reduced_to_one_period() {
+        let n = crate::test_support::finishes_within(10, || {
+            let mut far = line_with(&[(20.0, 10.0)]);
+            far.dash_start(1e300);
+            let mut inf = line_with(&[(20.0, 10.0)]);
+            inf.dash_start(f64::INFINITY);
+            (count_gen_vertices(&mut far, 1_000_000), count_gen_vertices(&mut inf, 1_000_000))
+        });
+        assert!(n.0 > 0 && n.0 < 20, "{n:?}");
+        assert!(n.1 > 0 && n.1 < 20, "{n:?}");
+        // Whole periods of offset change nothing: four periods and one land
+        // on the same dash.
+        let mut four = line_with(&[(20.0, 10.0)]);
+        four.dash_start(30.0 * 4.0 + 7.0);
+        let mut one = line_with(&[(20.0, 10.0)]);
+        one.dash_start(30.0 + 7.0);
+        assert_eq!(collect_gen_vertices(&mut four), collect_gen_vertices(&mut one));
     }
 }
