@@ -96,7 +96,19 @@ pub struct RasterizerCellsAa {
     max_x: i32,
     max_y: i32,
     sorted: bool,
+    /// The most cells `add_curr_cell` stores.
+    cell_limit: usize,
+    /// A cell was dropped at the limit: the outline is incomplete, and the
+    /// remaining edges are not walked.
+    full: bool,
 }
+
+/// The most cells one rasterizer stores: AGG's default `cell_block_limit` of
+/// 1024 blocks of 4096 cells. An edge stores about one cell per pixel it
+/// crosses, so without a clip box one line across the coordinate range is
+/// millions of cells; past the limit further cells are dropped, as in AGG,
+/// and the edges stop being walked.
+pub const DEFAULT_CELL_LIMIT: usize = 1024 * 4096;
 
 /// Limit for dx magnitude before recursive subdivision in `line()`.
 const DX_LIMIT: i64 = 16384 << POLY_SUBPIXEL_SHIFT;
@@ -116,7 +128,26 @@ impl RasterizerCellsAa {
             max_x: i32::MIN,
             max_y: i32::MIN,
             sorted: false,
+            cell_limit: DEFAULT_CELL_LIMIT,
+            full: false,
         }
+    }
+
+    /// Store at most `limit` cells (AGG's `cell_block_limit`, in cells).
+    pub fn set_cell_limit(&mut self, limit: usize) {
+        self.cell_limit = limit;
+    }
+
+    /// The most cells this rasterizer stores.
+    #[inline]
+    pub fn cell_limit(&self) -> usize {
+        self.cell_limit
+    }
+
+    /// Whether cells were dropped at the limit since the last `reset`.
+    #[inline]
+    pub fn cells_dropped(&self) -> bool {
+        self.full
     }
 
     /// Reset the rasterizer, discarding all cells.
@@ -131,6 +162,7 @@ impl RasterizerCellsAa {
         self.max_x = i32::MIN;
         self.max_y = i32::MIN;
         self.sorted = false;
+        self.full = false;
     }
 
     /// Set the current style cell (used by compound rasterizer; no-op for basic usage).
@@ -202,6 +234,10 @@ impl RasterizerCellsAa {
     #[inline]
     pub(crate) fn add_curr_cell(&mut self) {
         if self.curr_cell.area | self.curr_cell.cover != 0 {
+            if self.cells.len() >= self.cell_limit {
+                self.full = true;
+                return;
+            }
             self.cells.push(self.curr_cell);
         }
     }
@@ -339,6 +375,9 @@ impl RasterizerCellsAa {
                 y1 += delta;
                 ex1 += incr;
                 self.set_curr_cell(ex1, ey);
+                if self.full {
+                    return;
+                }
             }
         }
         delta = y2 - y1;
@@ -351,6 +390,9 @@ impl RasterizerCellsAa {
     /// This is the primary entry point for the rasterizer. Large dx values
     /// are handled by recursive subdivision (matching the C++ implementation).
     pub fn line(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+        if self.full {
+            return;
+        }
         let dx = x2 as i64 - x1 as i64;
 
         if dx >= DX_LIMIT || dx <= -DX_LIMIT {
@@ -434,6 +476,9 @@ impl RasterizerCellsAa {
                 self.curr_cell.area = area;
                 ey1 += incr;
                 self.set_curr_cell(ex, ey1);
+                if self.full {
+                    return;
+                }
             }
             delta = fy2 - POLY_SUBPIXEL_SCALE as i32 + first;
             self.curr_cell.cover += delta;
@@ -492,6 +537,9 @@ impl RasterizerCellsAa {
 
                 ey1 += incr;
                 self.set_curr_cell(x_from >> POLY_SUBPIXEL_SHIFT, ey1);
+                if self.full {
+                    return;
+                }
             }
         }
         self.render_hline(ey1, x_from, POLY_SUBPIXEL_SCALE as i32 - first, x2, fy2);

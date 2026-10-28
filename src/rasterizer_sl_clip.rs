@@ -15,10 +15,18 @@ use crate::rasterizer_cells_aa::RasterizerCellsAa;
 // Coordinate conversion helpers (port of ras_conv_int)
 // ============================================================================
 
-/// Convert double to 24.8 fixed-point (upscale).
+/// AGG's `poly_max_coord`: the largest 24.8 coordinate whose differences,
+/// which the clipper takes in i32, cannot overflow.
+const POLY_MAX_COORD: f64 = ((1 << 30) - 1) as f64;
+
+/// Convert double to 24.8 fixed-point (upscale), saturated to
+/// `poly_max_coord` as AGG's `ras_conv_int_sat` does: a coordinate past ~8
+/// million pixels would otherwise round to i32::MIN / i32::MAX, where the
+/// clipper's `clip.x1 - x1` overflows. NaN maps to 0; the rasterizer skips
+/// non-finite vertices before they get here.
 #[inline]
 fn upscale(v: f64) -> i32 {
-    iround(v * POLY_SUBPIXEL_SCALE as f64)
+    iround((v * POLY_SUBPIXEL_SCALE as f64).clamp(-POLY_MAX_COORD, POLY_MAX_COORD))
 }
 
 /// Integer coordinate to subpixel X (identity for int conv).

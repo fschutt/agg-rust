@@ -9,6 +9,7 @@ use crate::basics::{
     is_close, is_move_to, is_stop, is_vertex, iround, FillingRule, VertexSource,
     POLY_SUBPIXEL_MASK, POLY_SUBPIXEL_SCALE, POLY_SUBPIXEL_SHIFT,
 };
+use crate::rasterizer_cells_aa::DEFAULT_CELL_LIMIT;
 use crate::rasterizer_scanline_aa::Scanline;
 
 // ============================================================================
@@ -108,6 +109,9 @@ struct CellsEngine {
     max_x: i32,
     max_y: i32,
     sorted: bool,
+    /// A cell was dropped at `DEFAULT_CELL_LIMIT` (see `rasterizer_cells_aa`):
+    /// the remaining edges are not walked.
+    full: bool,
 }
 
 impl CellsEngine {
@@ -123,6 +127,7 @@ impl CellsEngine {
             max_x: i32::MIN,
             max_y: i32::MIN,
             sorted: false,
+            full: false,
         }
     }
 
@@ -137,6 +142,7 @@ impl CellsEngine {
         self.max_x = i32::MIN;
         self.max_y = i32::MIN;
         self.sorted = false;
+        self.full = false;
     }
 
     #[inline]
@@ -189,6 +195,10 @@ impl CellsEngine {
     #[inline]
     fn add_curr_cell(&mut self) {
         if self.curr_cell.area | self.curr_cell.cover != 0 {
+            if self.cells.len() >= DEFAULT_CELL_LIMIT {
+                self.full = true;
+                return;
+            }
             self.cells.push(self.curr_cell);
         }
     }
@@ -271,6 +281,9 @@ impl CellsEngine {
                 y1 += delta;
                 ex1 += incr;
                 self.set_curr_cell(ex1, ey);
+                if self.full {
+                    return;
+                }
             }
         }
         delta = y2 - y1;
@@ -279,6 +292,9 @@ impl CellsEngine {
     }
 
     fn line(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+        if self.full {
+            return;
+        }
         let dx = x2 as i64 - x1 as i64;
 
         if dx >= DX_LIMIT || dx <= -DX_LIMIT {
@@ -336,6 +352,9 @@ impl CellsEngine {
                 self.curr_cell.area = area;
                 ey1 += incr;
                 self.set_curr_cell(ex, ey1);
+                if self.full {
+                    return;
+                }
             }
             delta = fy2 - POLY_SUBPIXEL_SCALE as i32 + first;
             self.curr_cell.cover += delta;
@@ -393,6 +412,9 @@ impl CellsEngine {
                 x_from = x_to;
                 ey1 += incr;
                 self.set_curr_cell(x_from >> POLY_SUBPIXEL_SHIFT, ey1);
+                if self.full {
+                    return;
+                }
             }
         }
         self.render_hline(ey1, x_from, POLY_SUBPIXEL_SCALE as i32 - first, x2, fy2);
@@ -455,8 +477,15 @@ impl CellsEngine {
 // Simple inline clipper for compound rasterizer
 // ============================================================================
 
+/// AGG's `poly_max_coord`: the largest 24.8 coordinate whose differences,
+/// which the clipper takes in i32, cannot overflow.
+const POLY_MAX_COORD: f64 = ((1 << 30) - 1) as f64;
+
+/// 24.8 fixed-point, saturated to `poly_max_coord` (AGG's
+/// `ras_conv_int_sat`), so a huge coordinate cannot overflow the clipper's
+/// subtractions.
 fn upscale(v: f64) -> i32 {
-    iround(v * POLY_SUBPIXEL_SCALE as f64)
+    iround((v * POLY_SUBPIXEL_SCALE as f64).clamp(-POLY_MAX_COORD, POLY_MAX_COORD))
 }
 
 fn downscale(v: i32) -> i32 {
@@ -625,6 +654,9 @@ pub struct RasterizerCompoundAa {
     clip_box: [i32; 4], // x1, y1, x2, y2 in subpixel coords
     clip_x1: i32,
     clip_y1: i32,
+    /// The contour began at a non-finite point: dropped up to the next
+    /// `move_to`.
+    skipping: bool,
 }
 
 impl RasterizerCompoundAa {
@@ -649,6 +681,7 @@ impl RasterizerCompoundAa {
             clip_box: [0; 4],
             clip_x1: 0,
             clip_y1: 0,
+            skipping: false,
         }
     }
 
@@ -706,6 +739,7 @@ impl RasterizerCompoundAa {
         if self.outline.sorted() {
             self.reset();
         }
+        self.skipping = false;
         self.start_x = downscale(x);
         self.start_y = downscale(y);
         if self.clipping {
@@ -734,10 +768,15 @@ impl RasterizerCompoundAa {
         }
     }
 
-    /// Move to position (f64 coords).
+    /// Move to position (f64 coords). A non-finite position starts no
+    /// contour: its vertices are dropped up to the next `move_to`.
     pub fn move_to_d(&mut self, x: f64, y: f64) {
         if self.outline.sorted() {
             self.reset();
+        }
+        self.skipping = !(x.is_finite() && y.is_finite());
+        if self.skipping {
+            return;
         }
         self.start_x = upscale(x);
         self.start_y = upscale(y);
@@ -750,8 +789,11 @@ impl RasterizerCompoundAa {
         }
     }
 
-    /// Line to position (f64 coords).
+    /// Line to position (f64 coords); a non-finite vertex is skipped.
     pub fn line_to_d(&mut self, x: f64, y: f64) {
+        if self.skipping || !(x.is_finite() && y.is_finite()) {
+            return;
+        }
         let x = upscale(x);
         let y = upscale(y);
         if self.clipping {
@@ -776,7 +818,7 @@ impl RasterizerCompoundAa {
             self.move_to_d(x, y);
         } else if is_vertex(cmd) {
             self.line_to_d(x, y);
-        } else if is_close(cmd) {
+        } else if is_close(cmd) && !self.skipping {
             let sx = self.start_x;
             let sy = self.start_y;
             if self.clipping {
@@ -808,8 +850,11 @@ impl RasterizerCompoundAa {
         self.outline.line(x1, y1, x2, y2);
     }
 
-    /// Add a single edge (f64 coords).
+    /// Add a single edge (f64 coords); none for a non-finite end.
     pub fn edge_d(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
+        if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+            return;
+        }
         if self.outline.sorted() {
             self.reset();
         }
@@ -1364,5 +1409,35 @@ mod tests {
         let mut ras = RasterizerCompoundAa::new();
         let buf = ras.allocate_cover_buffer(100);
         assert_eq!(buf.len(), 100);
+    }
+
+    // The same guards as the scanline rasterizer's: a contour
+    // starting at NaN is dropped, a NaN vertex is skipped, and coordinates
+    // past the fixed-point range saturate instead of overflowing the clipper.
+    #[test]
+    fn a_contour_starting_at_nan_is_dropped() {
+        let mut ras = RasterizerCompoundAa::new();
+        ras.styles(0, -1);
+        ras.move_to_d(f64::NAN, 0.0);
+        ras.line_to_d(50.0, 50.0);
+        ras.line_to_d(60.0, 70.0);
+        let close = crate::basics::PATH_CMD_END_POLY | crate::basics::PATH_FLAGS_CLOSE;
+        ras.add_vertex(0.0, 0.0, close);
+        assert!(!ras.rewind_scanlines(), "nothing is left to draw");
+    }
+
+    #[test]
+    fn huge_coordinates_are_clipped_without_overflow() {
+        let mut ras = RasterizerCompoundAa::new();
+        ras.clip_box(0.0, 0.0, 100.0, 100.0);
+        ras.styles(0, -1);
+        // This clipper drops what lies outside the box, so the triangle's
+        // edges have to cross it to leave cells.
+        ras.move_to_d(-1e30, 10.0);
+        ras.line_to_d(f64::NAN, 3.0);
+        ras.line_to_d(90.0, 10.0);
+        ras.line_to_d(50.0, 1e30);
+        ras.line_to_d(-1e30, 10.0);
+        assert!(ras.rewind_scanlines(), "the clip box is partly covered");
     }
 }

@@ -62,6 +62,9 @@ enum Status {
     MoveTo,
     LineTo,
     Closed,
+    /// The contour began at a non-finite point: its vertices are dropped up
+    /// to the next `move_to`.
+    Skipped,
 }
 
 /// High-level polygon rasterizer with anti-aliased output.
@@ -124,6 +127,17 @@ impl RasterizerScanlineAa {
         );
     }
 
+    /// Store at most `limit` cells (AGG's `cell_block_limit`, in cells; the
+    /// default is [`crate::rasterizer_cells_aa::DEFAULT_CELL_LIMIT`]).
+    pub fn set_cell_limit(&mut self, limit: usize) {
+        self.outline.set_cell_limit(limit);
+    }
+
+    /// Whether the outline lost cells at the cell limit.
+    pub fn cells_dropped(&self) -> bool {
+        self.outline.cells_dropped()
+    }
+
     /// Disable clipping.
     pub fn reset_clipping(&mut self) {
         self.reset();
@@ -165,12 +179,20 @@ impl RasterizerScanlineAa {
     }
 
     /// Move to a new position in floating-point coordinates.
+    ///
+    /// A non-finite position has nowhere to start a contour: the contour is
+    /// dropped up to the next `move_to`, rather than drawn from the origin
+    /// that NaN would round to.
     pub fn move_to_d(&mut self, x: f64, y: f64) {
         if self.outline.sorted() {
             self.reset();
         }
         if self.auto_close {
             self.close_polygon();
+        }
+        if !(x.is_finite() && y.is_finite()) {
+            self.status = Status::Skipped;
+            return;
         }
         let sx = poly_coord(x);
         let sy = poly_coord(y);
@@ -180,8 +202,12 @@ impl RasterizerScanlineAa {
         self.status = Status::MoveTo;
     }
 
-    /// Line to in floating-point coordinates.
+    /// Line to in floating-point coordinates. A non-finite vertex is skipped:
+    /// the edge runs from the previous vertex to the next finite one.
     pub fn line_to_d(&mut self, x: f64, y: f64) {
+        if self.status == Status::Skipped || !(x.is_finite() && y.is_finite()) {
+            return;
+        }
         self.clipper
             .line_to(&mut self.outline, poly_coord(x), poly_coord(y));
         self.status = Status::LineTo;
@@ -208,8 +234,12 @@ impl RasterizerScanlineAa {
         self.status = Status::MoveTo;
     }
 
-    /// Add a single edge in floating-point coordinates.
+    /// Add a single edge in floating-point coordinates (none for a
+    /// non-finite end).
     pub fn edge_d(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
+        if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+            return;
+        }
         if self.outline.sorted() {
             self.reset();
         }
@@ -877,5 +907,107 @@ mod tests {
 
             assert_eq!(direct, replayed, "mismatch at offset ({dx}, {dy})");
         }
+    }
+
+    // --- non-finite and huge input ---
+
+    fn triangle_spans(points: &[(f64, f64)]) -> Vec<(i32, i32, u32, u32)> {
+        let mut ras = RasterizerScanlineAa::new();
+        ras.move_to_d(points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            ras.line_to_d(x, y);
+        }
+        if !ras.rewind_scanlines() {
+            return Vec::new();
+        }
+        collect_scanlines(&mut ras)
+    }
+
+    // A NaN coordinate rounds to 0 in fixed point, so a polyline with one NaN
+    // point would grow a spike to the origin. It is skipped instead.
+    #[test]
+    fn a_nan_vertex_is_skipped_not_moved_to_the_origin() {
+        let clean = triangle_spans(&[(10.0, 10.0), (90.0, 10.0), (50.0, 90.0)]);
+        let nan = f64::NAN;
+        let with_nan = triangle_spans(&[(10.0, 10.0), (nan, nan), (90.0, 10.0), (50.0, 90.0)]);
+        assert_eq!(with_nan, clean);
+        let inf = f64::INFINITY;
+        let with_inf = triangle_spans(&[(10.0, 10.0), (90.0, 10.0), (inf, 3.0), (50.0, 90.0)]);
+        assert_eq!(with_inf, clean);
+    }
+
+    // A contour that STARTS at a non-finite point has no place to start: it
+    // is dropped up to the next move_to, rather than drawn from the origin.
+    #[test]
+    fn a_contour_starting_at_nan_is_dropped() {
+        assert!(triangle_spans(&[(f64::NAN, 0.0), (50.0, 50.0), (60.0, 70.0)]).is_empty());
+
+        let mut ras = RasterizerScanlineAa::new();
+        ras.move_to_d(f64::NAN, 0.0);
+        ras.line_to_d(50.0, 50.0);
+        ras.line_to_d(60.0, 70.0);
+        ras.move_to_d(10.0, 10.0);
+        ras.line_to_d(90.0, 10.0);
+        ras.line_to_d(50.0, 90.0);
+        assert!(ras.rewind_scanlines());
+        assert_eq!(
+            collect_scanlines(&mut ras),
+            triangle_spans(&[(10.0, 10.0), (90.0, 10.0), (50.0, 90.0)]),
+            "the next finite contour still draws"
+        );
+    }
+
+    // Coordinates past the 24.8 fixed-point range would round to i32::MIN /
+    // i32::MAX, where the clipper's `clip.x1 - x1` overflows (a panic in a
+    // debug build). They are held to AGG's `poly_max_coord` instead.
+    #[test]
+    fn huge_coordinates_are_clipped_without_overflow() {
+        let mut ras = RasterizerScanlineAa::new();
+        ras.clip_box(0.0, 0.0, 100.0, 100.0);
+        ras.move_to_d(-1e30, -1e30);
+        ras.line_to_d(1e30, 50.0);
+        ras.line_to_d(50.0, 1e30);
+        assert!(ras.rewind_scanlines(), "the clip box is partly covered");
+        for (y, x, len, _) in collect_scanlines(&mut ras) {
+            assert!((0..=100).contains(&y), "row {y} is outside the clip box");
+            assert!(x >= 0 && x + len as i32 <= 101, "span {x}+{len} is outside the clip box");
+        }
+    }
+
+    // Without a clip box, a line across the whole coordinate range stores one
+    // cell per pixel it crosses: millions of cells per segment, and seconds
+    // spent in `add_curr_cell`. AGG caps the cell count (`cell_block_limit`);
+    // past the cap further cells are dropped and the work stops.
+    #[test]
+    fn the_cell_count_is_capped() {
+        use crate::rasterizer_cells_aa::DEFAULT_CELL_LIMIT;
+        // One edge, five million rows tall: one cell per row.
+        let mut ras = RasterizerScanlineAa::new();
+        ras.auto_close(false);
+        ras.move_to_d(0.5, -2.5e6);
+        ras.line_to_d(1.5, 2.5e6);
+        ras.rewind_scanlines();
+        assert!(
+            ras.outline.total_cells() as usize <= DEFAULT_CELL_LIMIT,
+            "{} cells",
+            ras.outline.total_cells()
+        );
+    }
+
+    #[test]
+    fn work_stops_at_a_custom_cell_limit() {
+        let mut ras = RasterizerScanlineAa::new();
+        ras.set_cell_limit(1_000);
+        let spans = crate::test_support::finishes_within(10, move || {
+            for i in 0..1_000 {
+                let x = f64::from(i);
+                ras.move_to_d(x, -1e6);
+                ras.line_to_d(x + 0.5, 1e6);
+                ras.line_to_d(x + 1.0, -1e6);
+            }
+            ras.rewind_scanlines();
+            ras.outline.total_cells()
+        });
+        assert!(spans <= 1_000, "{spans} cells");
     }
 }
