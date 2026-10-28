@@ -170,7 +170,8 @@ impl MathStroke {
             });
         } else {
             let da = (self.width_abs / (self.width_abs + 0.125 / self.approx_scale)).acos() * 2.0;
-            let n = (PI / da) as i32;
+            // A huge width rounds `da` to 0 and the count to i32::MAX.
+            let n = ((PI / da) as i32).min(crate::arc::ARC_MAX_STEPS as i32);
             let da = PI / (n + 1) as f64;
 
             vc.push(PointD {
@@ -382,6 +383,8 @@ impl MathStroke {
         let mut a1 = (dy1 * self.width_sign as f64).atan2(dx1 * self.width_sign as f64);
         let a2_init = (dy2 * self.width_sign as f64).atan2(dx2 * self.width_sign as f64);
 
+        // The step shrinks with the width; the counts below are capped at
+        // ARC_MAX_STEPS, as a huge width rounds it to 0.
         let da = (self.width_abs / (self.width_abs + 0.125 / self.approx_scale)).acos() * 2.0;
 
         Self::add_vertex(vc, x + dx1, y + dy1);
@@ -391,7 +394,7 @@ impl MathStroke {
             if a1 > a2 {
                 a2 += 2.0 * PI;
             }
-            let n = ((a2 - a1) / da) as i32;
+            let n = (((a2 - a1) / da) as i32).min(crate::arc::ARC_MAX_STEPS as i32);
             let da = (a2 - a1) / (n + 1) as f64;
             a1 += da;
             for _ in 0..n {
@@ -403,7 +406,7 @@ impl MathStroke {
             if a1 < a2 {
                 a2 -= 2.0 * PI;
             }
-            let n = ((a1 - a2) / da) as i32;
+            let n = (((a1 - a2) / da) as i32).min(crate::arc::ARC_MAX_STEPS as i32);
             let da = (a1 - a2) / (n + 1) as f64;
             a1 -= da;
             for _ in 0..n {
@@ -665,5 +668,41 @@ mod tests {
         let v2 = vd(20.0, 0.0, 0.0);
         ms.calc_join(&mut vc, &v0, &v1, &v2, 10.0, 10.0);
         assert!(!vc.is_empty());
+    }
+
+    // A round cap or join takes `PI / da` steps, and `da` shrinks with the
+    // stroke width: a width of 1e13 asks for ten million points per cap, and
+    // past ~1e15 `da` rounds to 0 and the count saturates to i32::MAX.
+    #[test]
+    fn a_huge_round_cap_has_a_bounded_point_count() {
+        for width in [1e13, 1e17, f64::MAX] {
+            let mut ms = MathStroke::new();
+            ms.set_line_cap(LineCap::Round);
+            ms.set_width(width);
+            let mut vc = Vec::new();
+            ms.calc_cap(&mut vc, &vd(0.0, 0.0, 10.0), &vd(10.0, 0.0, 0.0), 10.0);
+            assert!(
+                vc.len() <= crate::arc::ARC_MAX_STEPS as usize + 2,
+                "{} points for width {width}",
+                vc.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_huge_round_join_has_a_bounded_point_count() {
+        let mut ms = MathStroke::new();
+        ms.set_line_join(LineJoin::Round);
+        ms.set_width(1e13);
+        let mut vc = Vec::new();
+        ms.calc_join(
+            &mut vc,
+            &vd(0.0, 0.0, 10.0),
+            &vd(10.0, 0.0, 10.0),
+            &vd(10.0, 10.0, 0.0),
+            10.0,
+            10.0,
+        );
+        assert!(vc.len() <= crate::arc::ARC_MAX_STEPS as usize + 2, "{} points", vc.len());
     }
 }

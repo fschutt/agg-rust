@@ -83,7 +83,8 @@ impl Ellipse {
     fn calc_num_steps(&mut self) {
         let ra = (self.rx.abs() + self.ry.abs()) / 2.0;
         let da = (ra / (ra + 0.125 / self.scale)).acos() * 2.0;
-        self.num = uround(2.0 * PI / da);
+        // A huge radius rounds `da` to 0 and the count to u32::MAX.
+        self.num = uround(2.0 * PI / da).min(crate::arc::ARC_MAX_STEPS);
     }
 }
 
@@ -249,5 +250,20 @@ mod tests {
         e.vertex(&mut x, &mut y);
         assert!(x.abs() < 1e-6);
         assert!((y - 10.0).abs() < 1e-6);
+    }
+
+    // A radius so large that the step angle rounds to 0 asks for
+    // `2 * PI / 0` steps, which saturates to u32::MAX vertices.
+    #[test]
+    fn a_huge_ellipse_has_a_bounded_step_count() {
+        let mut e = Ellipse::new(0.0, 0.0, 1e17, 1e17, 0, false);
+        e.rewind(0);
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut n = 0usize;
+        while n < 10_000_000 && !is_stop(e.vertex(&mut x, &mut y)) {
+            n += 1;
+        }
+        assert!(n <= crate::arc::ARC_MAX_STEPS as usize + 2, "{n} vertices");
+        assert!(n > 4);
     }
 }

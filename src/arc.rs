@@ -6,6 +6,16 @@
 
 use crate::basics::{is_stop, VertexSource, PATH_CMD_LINE_TO, PATH_CMD_MOVE_TO, PATH_CMD_STOP, PI};
 
+/// The most steps a round shape (an arc, an ellipse, a round cap or join) is
+/// divided into. The step angle shrinks with the radius, and once
+/// `ra / (ra + 0.125)` rounds to 1 it is 0: the count would be infinite. A
+/// radius of 1e9 already takes about 200 000 steps per turn.
+pub(crate) const ARC_MAX_STEPS: u32 = 1 << 18;
+
+/// How many whole turns `normalize` adds one by one, as AGG does, before it
+/// computes the result directly (an angle of 1e300 would never get there).
+const MAX_TURNS_STEPPED: u32 = 64;
+
 /// Arc vertex generator.
 ///
 /// Generates vertices along an elliptical arc defined by center, radii,
@@ -25,6 +35,11 @@ pub struct Arc {
     ccw: bool,
     initialized: bool,
     path_cmd: u32,
+    /// A centre, radius or angle is not finite: the arc has no vertices.
+    empty: bool,
+    /// Steps emitted since `rewind`, so the walk ends even when adding the
+    /// step no longer changes the angle.
+    steps: u32,
 }
 
 impl Arc {
@@ -44,6 +59,8 @@ impl Arc {
             ccw: false,
             initialized: false,
             path_cmd: PATH_CMD_STOP,
+            empty: false,
+            steps: 0,
         };
         arc.normalize(a1, a2, ccw);
         arc
@@ -64,6 +81,8 @@ impl Arc {
             ccw: false,
             initialized: false,
             path_cmd: PATH_CMD_STOP,
+            empty: false,
+            steps: 0,
         }
     }
 
@@ -99,27 +118,64 @@ impl Arc {
         let mut a2 = a2;
 
         if ccw {
-            while a2 < a1 {
-                a2 += PI * 2.0;
-            }
+            a2 = turn_past(a2, a1);
         } else {
-            while a1 < a2 {
-                a1 += PI * 2.0;
-            }
+            a1 = turn_past(a1, a2);
+        }
+
+        // At most ARC_MAX_STEPS steps over the sweep: a step angle of 0 (a
+        // huge radius) or NaN, or a sweep of many turns, gets a coarser one.
+        let sweep = (a2 - a1).abs();
+        let steps = sweep / self.da;
+        if steps.is_nan() || steps > f64::from(ARC_MAX_STEPS) {
+            self.da = sweep / f64::from(ARC_MAX_STEPS);
+        }
+        if self.da == 0.0 {
+            // No sweep at all: any step reaches the end at once.
+            self.da = 1.0;
+        }
+        if !ccw {
             self.da = -self.da;
         }
 
         self.ccw = ccw;
         self.start = a1;
         self.end = a2;
+        self.empty = ![self.x, self.y, self.rx, self.ry, a1, a2, self.da]
+            .iter()
+            .all(|v| v.is_finite());
         self.initialized = true;
+    }
+}
+
+/// `angle` turned forward by whole turns until it is at least `limit`, as
+/// AGG's `while (angle < limit) angle += 2 * pi`, but in bounded time.
+fn turn_past(angle: f64, limit: f64) -> f64 {
+    let mut angle = angle;
+    for _ in 0..MAX_TURNS_STEPPED {
+        if angle >= limit {
+            return angle;
+        }
+        angle += PI * 2.0;
+    }
+    if angle >= limit {
+        angle
+    } else {
+        // `limit` plus the remainder: the same angle modulo a turn, and no
+        // more than one turn past `limit`. NaN for an infinite input.
+        limit + (angle - limit).rem_euclid(PI * 2.0)
     }
 }
 
 impl VertexSource for Arc {
     fn rewind(&mut self, _path_id: u32) {
-        self.path_cmd = PATH_CMD_MOVE_TO;
+        self.path_cmd = if self.empty {
+            PATH_CMD_STOP
+        } else {
+            PATH_CMD_MOVE_TO
+        };
         self.angle = self.start;
+        self.steps = 0;
     }
 
     fn vertex(&mut self, x: &mut f64, y: &mut f64) -> u32 {
@@ -127,7 +183,8 @@ impl VertexSource for Arc {
             return PATH_CMD_STOP;
         }
 
-        if (self.angle < self.end - self.da / 4.0) != self.ccw {
+        self.steps += 1;
+        if (self.angle < self.end - self.da / 4.0) != self.ccw || self.steps > ARC_MAX_STEPS + 1 {
             *x = self.x + self.end.cos() * self.rx;
             *y = self.y + self.end.sin() * self.ry;
             self.path_cmd = PATH_CMD_STOP;
@@ -307,5 +364,76 @@ mod tests {
         let arc = Arc::default_new();
         assert_eq!(arc.approximation_scale(), 1.0);
         assert!(!arc.initialized);
+    }
+
+    // --- non-finite and huge input ---
+
+    /// Vertices until STOP, giving up at `cap` (a generator that never stops).
+    fn count_vertices(vs: &mut dyn VertexSource, cap: usize) -> usize {
+        vs.rewind(0);
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut n = 0;
+        while n < cap && !is_stop(vs.vertex(&mut x, &mut y)) {
+            n += 1;
+        }
+        n
+    }
+
+    // A radius so large that `ra / (ra + 0.125)` rounds to 1 makes the step
+    // angle 0: unguarded, the arc never reaches its end.
+    #[test]
+    fn a_huge_arc_has_a_bounded_vertex_count() {
+        for ccw in [true, false] {
+            let mut arc = Arc::new(0.0, 0.0, 1e17, 1e17, 0.0, PI, ccw);
+            let n = count_vertices(&mut arc, 10_000_000);
+            assert!(n <= ARC_MAX_STEPS as usize + 3, "{n} vertices (ccw {ccw})");
+            assert!(n > 3, "a half turn still has its steps");
+        }
+    }
+
+    // A NaN radius makes the step angle NaN, and a clockwise arc's end test
+    // is false for NaN: unguarded, it never stops either.
+    #[test]
+    fn an_arc_with_a_non_finite_parameter_is_empty() {
+        let counts = crate::test_support::finishes_within(10, || {
+            let mut counts = Vec::new();
+            for ccw in [true, false] {
+                for mut arc in [
+                    Arc::new(0.0, 0.0, f64::NAN, f64::NAN, 0.0, PI, ccw),
+                    Arc::new(f64::NAN, 0.0, 10.0, 10.0, 0.0, PI, ccw),
+                    Arc::new(0.0, 0.0, 10.0, f64::INFINITY, 0.0, PI, ccw),
+                    Arc::new(0.0, 0.0, 10.0, 10.0, f64::NEG_INFINITY, PI, ccw),
+                ] {
+                    counts.push(count_vertices(&mut arc, 10_000_000));
+                }
+            }
+            counts
+        });
+        assert_eq!(counts, vec![0; 8]);
+    }
+
+    // `normalize` turns an angle by whole turns until it passes the other,
+    // one turn per iteration: at -1e300 the addition is absorbed, so a plain
+    // loop never ends.
+    #[test]
+    fn an_arc_with_a_huge_angle_normalizes_in_bounded_time() {
+        let n = crate::test_support::finishes_within(10, || {
+            let mut cw = Arc::new(0.0, 0.0, 10.0, 10.0, -1e300, 0.0, false);
+            let mut ccw = Arc::new(0.0, 0.0, 10.0, 10.0, 1e300, 0.0, true);
+            (count_vertices(&mut cw, 10_000_000), count_vertices(&mut ccw, 10_000_000))
+        });
+        assert!(n.0 <= ARC_MAX_STEPS as usize + 3 && n.1 <= ARC_MAX_STEPS as usize + 3, "{n:?}");
+    }
+
+    // The guards change nothing for ordinary arcs: a full circle of radius 10
+    // still takes the steps AGG gives it.
+    #[test]
+    fn an_ordinary_arc_keeps_its_step_count() {
+        let mut arc = Arc::new(0.0, 0.0, 10.0, 10.0, 0.0, PI * 2.0, true);
+        let ra: f64 = 10.0;
+        let da = (ra / (ra + 0.125)).acos() * 2.0;
+        let expected = (PI * 2.0 / da).ceil() as usize + 1;
+        let n = count_vertices(&mut arc, 10_000);
+        assert!(n.abs_diff(expected) <= 1, "{n} vertices, expected about {expected}");
     }
 }
