@@ -158,3 +158,29 @@ pub mod trans_double_path;
 pub mod font_engine;
 #[cfg(feature = "font")]
 pub mod font_cache;
+
+// Shared helpers for the unit tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+
+    /// Runs `work` on its own thread and returns what it returned, failing the
+    /// test when it is still running after `seconds`. The guard tests feed
+    /// inputs that spin for minutes without their guard; this turns such a
+    /// spin into a failure instead of a hung test run.
+    pub fn finishes_within<T: Send + 'static>(
+        seconds: u64,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        match rx.recv_timeout(Duration::from_secs(seconds)) {
+            Ok(value) => value,
+            Err(RecvTimeoutError::Timeout) => panic!("still running after {seconds} s"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the work panicked"),
+        }
+    }
+}

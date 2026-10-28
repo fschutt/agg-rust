@@ -23,6 +23,15 @@ use crate::math::calc_sq_distance;
 const CURVE_COLLINEARITY_EPSILON: f64 = 1e-30;
 const CURVE_ANGLE_TOLERANCE_EPSILON: f64 = 0.01;
 const CURVE_RECURSION_LIMIT: u32 = 32;
+/// The most subdivision steps one curve may take. The depth limit alone
+/// allows 2^33 of them, and a curve a trillion units across (or one whose
+/// coordinates are NaN, which no flatness test accepts) asks for all of them.
+/// An ordinary curve takes a few dozen; one a million pixels across, a few
+/// thousand. Past the budget each remaining piece is drawn as its chord.
+const CURVE_SUBDIVISION_BUDGET: u32 = 1 << 16;
+/// The most steps an incremental flattener divides one curve into: its step
+/// count grows with the curve's length.
+const CURVE_INC_MAX_STEPS: i32 = 1 << 16;
 
 // ============================================================================
 // Curve approximation method
@@ -222,7 +231,10 @@ impl Curve3Inc {
 
         let len = (dx1 * dx1 + dy1 * dy1).sqrt() + (dx2 * dx2 + dy2 * dy2).sqrt();
 
-        self.num_steps = crate::basics::uround(len * 0.25 * self.scale) as i32;
+        // Capped before the cast: `uround` saturates at u32::MAX, which would
+        // wrap to a negative i32.
+        self.num_steps =
+            crate::basics::uround(len * 0.25 * self.scale).min(CURVE_INC_MAX_STEPS as u32) as i32;
 
         if self.num_steps < 4 {
             self.num_steps = 4;
@@ -318,6 +330,8 @@ pub struct Curve3Div {
     angle_tolerance: f64,
     count: usize,
     points: Vec<PointD>,
+    /// Subdivision steps left for the curve being flattened.
+    budget: u32,
 }
 
 impl Curve3Div {
@@ -328,6 +342,7 @@ impl Curve3Div {
             angle_tolerance: 0.0,
             count: 0,
             points: Vec::new(),
+            budget: 0,
         }
     }
 
@@ -368,7 +383,11 @@ impl Curve3Div {
 
     fn bezier(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
         self.points.push(PointD { x: x1, y: y1 });
-        self.recursive_bezier(x1, y1, x2, y2, x3, y3, 0);
+        // A non-finite coordinate leaves no shape to follow, only the chord.
+        if [x1, y1, x2, y2, x3, y3].iter().all(|v| v.is_finite()) {
+            self.budget = CURVE_SUBDIVISION_BUDGET;
+            self.recursive_bezier(x1, y1, x2, y2, x3, y3, 0);
+        }
         self.points.push(PointD { x: x3, y: y3 });
     }
 
@@ -386,6 +405,11 @@ impl Curve3Div {
         if level > CURVE_RECURSION_LIMIT {
             return;
         }
+        if self.budget == 0 {
+            self.points.push(PointD { x: x3, y: y3 });
+            return;
+        }
+        self.budget -= 1;
 
         // Calculate midpoints
         let x12 = (x1 + x2) / 2.0;
@@ -581,7 +605,9 @@ impl Curve4Inc {
             * 0.25
             * self.scale;
 
-        self.num_steps = crate::basics::uround(len) as i32;
+        // Capped before the cast: `uround` saturates at u32::MAX, which would
+        // wrap to a negative i32.
+        self.num_steps = crate::basics::uround(len).min(CURVE_INC_MAX_STEPS as u32) as i32;
 
         if self.num_steps < 4 {
             self.num_steps = 4;
@@ -702,6 +728,8 @@ pub struct Curve4Div {
     cusp_limit: f64,
     count: usize,
     points: Vec<PointD>,
+    /// Subdivision steps left for the curve being flattened.
+    budget: u32,
 }
 
 impl Curve4Div {
@@ -713,6 +741,7 @@ impl Curve4Div {
             cusp_limit: 0.0,
             count: 0,
             points: Vec::new(),
+            budget: 0,
         }
     }
 
@@ -787,7 +816,11 @@ impl Curve4Div {
     #[allow(clippy::too_many_arguments)]
     fn bezier(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, x4: f64, y4: f64) {
         self.points.push(PointD { x: x1, y: y1 });
-        self.recursive_bezier(x1, y1, x2, y2, x3, y3, x4, y4, 0);
+        // A non-finite coordinate leaves no shape to follow, only the chord.
+        if [x1, y1, x2, y2, x3, y3, x4, y4].iter().all(|v| v.is_finite()) {
+            self.budget = CURVE_SUBDIVISION_BUDGET;
+            self.recursive_bezier(x1, y1, x2, y2, x3, y3, x4, y4, 0);
+        }
         self.points.push(PointD { x: x4, y: y4 });
     }
 
@@ -807,6 +840,11 @@ impl Curve4Div {
         if level > CURVE_RECURSION_LIMIT {
             return;
         }
+        if self.budget == 0 {
+            self.points.push(PointD { x: x4, y: y4 });
+            return;
+        }
+        self.budget -= 1;
 
         // Calculate all the mid-points of the line segments
         let x12 = (x1 + x2) / 2.0;
@@ -1562,5 +1600,112 @@ mod tests {
         assert!((li.1 - 20.0).abs() < 1e-6);
         assert!((ld.0 - 90.0).abs() < 1e-6);
         assert!((ld.1 - 20.0).abs() < 1e-6);
+    }
+
+    // --- non-finite and huge input ---
+
+    use crate::test_support::finishes_within;
+
+    /// The most points a subdivided curve may produce: the budget, plus the
+    /// chord ends pushed while the recursion unwinds, plus both endpoints.
+    const MAX_DIV_POINTS: usize =
+        CURVE_SUBDIVISION_BUDGET as usize + 2 * (CURVE_RECURSION_LIMIT as usize + 2) + 2;
+
+    // An SVG ellipse with `cy="NaN"` reaches the cubic flattener with NaN
+    // control points. Every flatness test is false for NaN, so without the
+    // guard the subdivision walks its whole recursion tree, 2^33 calls.
+    #[test]
+    fn curve4_div_with_a_nan_control_point_is_its_chord() {
+        let verts = finishes_within(10, || {
+            collect_vertices(&mut Curve4Div::new_with_points(
+                0.0,
+                0.0,
+                f64::NAN,
+                10.0,
+                20.0,
+                10.0,
+                30.0,
+                0.0,
+            ))
+        });
+        assert_eq!(verts.len(), 2, "only the two endpoints: {verts:?}");
+        assert_eq!((verts[0].0, verts[0].1, verts[0].2), (0.0, 0.0, PATH_CMD_MOVE_TO));
+        assert_eq!((verts[1].0, verts[1].1, verts[1].2), (30.0, 0.0, PATH_CMD_LINE_TO));
+    }
+
+    #[test]
+    fn curve3_div_with_an_infinite_control_point_is_its_chord() {
+        let verts = finishes_within(10, || {
+            collect_vertices(&mut Curve3Div::new_with_points(
+                0.0,
+                0.0,
+                f64::INFINITY,
+                5.0,
+                30.0,
+                0.0,
+            ))
+        });
+        assert_eq!(verts.len(), 2, "only the two endpoints: {verts:?}");
+        assert_eq!((verts[1].0, verts[1].1), (30.0, 0.0));
+    }
+
+    // A curve a trillion units across needs about two million points at the
+    // default tolerance. The depth limit alone allows 2^33 nodes, so the
+    // number of subdivisions is bounded as well.
+    #[test]
+    fn curve4_div_work_is_bounded_for_huge_coordinates() {
+        let verts = finishes_within(30, || {
+            collect_vertices(&mut Curve4Div::new_with_points(
+                0.0, 0.0, 1e12, 1e12, -1e12, 1e12, 0.0, 1.0,
+            ))
+        });
+        assert!(
+            verts.len() <= MAX_DIV_POINTS,
+            "{} points for one curve",
+            verts.len()
+        );
+        assert_eq!((verts[0].0, verts[0].1), (0.0, 0.0));
+        let last = verts[verts.len() - 1];
+        assert_eq!((last.0, last.1), (0.0, 1.0), "the curve still ends at its end point");
+    }
+
+    #[test]
+    fn curve3_div_work_is_bounded_for_huge_coordinates() {
+        let verts = finishes_within(30, || {
+            collect_vertices(&mut Curve3Div::new_with_points(0.0, 0.0, 1e14, 1e14, 2e14, 0.0))
+        });
+        assert!(
+            verts.len() <= MAX_DIV_POINTS,
+            "{} points for one curve",
+            verts.len()
+        );
+        let last = verts[verts.len() - 1];
+        assert_eq!((last.0, last.1), (2e14, 0.0));
+    }
+
+    // The bounded curve still follows its shape: every point of a large but
+    // finite curve lies inside its control hull.
+    #[test]
+    fn a_budgeted_curve_stays_inside_its_hull() {
+        let verts = collect_vertices(&mut Curve4Div::new_with_points(
+            0.0, 0.0, 1e12, 1e12, -1e12, 1e12, 0.0, 1.0,
+        ));
+        for (x, y, _) in verts {
+            assert!((-1e12..=1e12).contains(&x) && (0.0..=1e12).contains(&y), "({x}, {y})");
+        }
+    }
+
+    // The incremental flatteners derive their step count from the curve's
+    // length: one step per four units of a long curve, unbounded.
+    #[test]
+    fn incremental_curves_have_a_bounded_step_count() {
+        let c4 = collect_vertices(&mut Curve4Inc::new_with_points(
+            0.0, 0.0, 3e8, 0.0, 6e8, 0.0, 9e8, 0.0,
+        ));
+        assert!(c4.len() <= CURVE_INC_MAX_STEPS as usize + 1, "{} steps", c4.len());
+        let c3 = collect_vertices(&mut Curve3Inc::new_with_points(0.0, 0.0, 4e8, 0.0, 8e8, 0.0));
+        assert!(c3.len() <= CURVE_INC_MAX_STEPS as usize + 1, "{} steps", c3.len());
+        assert_eq!(c4.last().map(|v| (v.0, v.1)), Some((9e8, 0.0)));
+        assert_eq!(c3.last().map(|v| (v.0, v.1)), Some((8e8, 0.0)));
     }
 }
